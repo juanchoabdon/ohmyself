@@ -92,6 +92,37 @@ export function authorOf(meta: NoteMeta): string | undefined {
   return name.length > 0 && name.length <= 80 ? name : undefined;
 }
 
+/**
+ * One write at a time per note, inside this process. The revision check
+ * (`assertRevision`) and the vault write used to be separate awaits, so two
+ * writers holding the same `base_revision` both passed the check and the later
+ * vault write silently replaced the earlier one — while the version rows could
+ * land in the other order, so the revision handed back by a write could show
+ * the other writer's body (bonds daily 2026-12-02: a dozen agents rewrote the
+ * page all day; bullets added by one vanished under another's edit with no
+ * conflict). Serialising check → write → version per note makes
+ * `base_revision` a real compare-and-swap. Single Railway instance: an
+ * in-process lock is enough.
+ */
+const noteLocks = new Map<string, Promise<void>>();
+
+export async function withNoteLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const prev = noteLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => (release = resolve));
+  const tail = prev.then(() => mine);
+  noteLocks.set(key, tail);
+  await prev;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (noteLocks.get(key) === tail) noteLocks.delete(key);
+  }
+}
+
+const noteLockKey = (spaceId: string, path: string) => `${spaceId}\u0000${path.trim().replace(/^\/+/, "")}`;
+
 export class Brain {
   constructor(
     private vault: Vault,
@@ -443,6 +474,17 @@ export class Brain {
     allowed: Visibility[],
     attr?: WriteAttribution,
   ): Promise<Note> {
+    return withNoteLock(noteLockKey(userId, path), () => this.updateNoteLocked(userId, path, patch, allowed, attr));
+  }
+
+  /** Caller holds the note's lock. */
+  private async updateNoteLocked(
+    userId: string,
+    path: string,
+    patch: UpdateNoteInput,
+    allowed: Visibility[],
+    attr?: WriteAttribution,
+  ): Promise<Note> {
     const { base_revision, ...notePatch } = patch;
     const current = await this.readNote(userId, path, allowed); // enforces visibility
     await this.assertRevision(userId, path, allowed, base_revision);
@@ -494,9 +536,13 @@ export class Brain {
     attr?: WriteAttribution,
     baseRevision?: string,
   ): Promise<Note> {
-    const current = await this.readNote(userId, path, allowed);
-    const body = `${current.body.replace(/\s+$/, "")}\n\n${text.trim()}\n`;
-    return this.updateNote(userId, path, { body, base_revision: baseRevision }, allowed, attr);
+    // Read and write under one lock: reading outside it let a write that
+    // landed in between be replaced by this append's older body.
+    return withNoteLock(noteLockKey(userId, path), async () => {
+      const current = await this.readNote(userId, path, allowed);
+      const body = `${current.body.replace(/\s+$/, "")}\n\n${text.trim()}\n`;
+      return this.updateNoteLocked(userId, path, { body, base_revision: baseRevision }, allowed, attr);
+    });
   }
 
   async deleteNote(
