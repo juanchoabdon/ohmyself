@@ -265,3 +265,9 @@ test("dos ítems distintos con la misma fecha no se confunden", () => {
   assert.equal(items.length, 2);
   assert.ok(items[1]?.includes("cita médica"));
 });
+
+test("la foto viva solo cita palabras dichas: lo inferido va sin comillas y sin etiquetas inventadas (2026-12-09)", async () => {
+  const { PICTURE_RULES } = await import("../journal.js");
+  assert.match(PICTURE_RULES, /Quotation marks are ONLY for words a member actually wrote/);
+  assert.match(PICTURE_RULES, /never coin a label, nickname or\s+catchphrase/);
+});

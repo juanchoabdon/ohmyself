@@ -179,6 +179,13 @@ export const PICTURE_RULES = `- relationship_update is the ACCUMULATED state of 
       dated line each, so the past is not mistaken for the present.
 - Every conclusion is an INFERENCE with its evidence and date. Prefer updating
   or retiring a stale conclusion over piling up contradictions.
+- Quotation marks are ONLY for words a member actually wrote in the
+  transcript, verbatim, with who said them. Everything you infer is said in
+  your own plain words, without quotes: never coin a label, nickname or
+  catchphrase for a member or for the group (a verb in quotes for what
+  someone "always does" when nobody in the room ever used it). The room's AI reads this
+  picture as what the group is like, and a coined word in quotes looks like
+  their own joke: it starts repeating a bit nobody here started.
 - Never produce psychological profiles or diagnoses of the members. Conclusions
   are practical and situational, never clinical or judgmental.
 - Do NOT include "Qué es este grupo" in relationship_update — that is
