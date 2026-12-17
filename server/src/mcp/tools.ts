@@ -62,6 +62,7 @@ import {
   type Visibility,
 } from "../core/index.js";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "../core/errors.js";
+import { applyTextEdits, MAX_TEXT_EDITS } from "../core/note-edits.js";
 import { buildPaletteResponse } from "../core/palette.js";
 import { buildPreviewUrl } from "../core/preview-url.js";
 import { getLinkContext } from "../core/link-intelligence.js";
@@ -81,9 +82,10 @@ const VisibilityEnum = z.enum(["public", "private", "secret"]);
  *  the multiplayer comment tools, then for the work-doc draft gate + the `url`
  *  every write now returns, then for the gate honoring a stored note's type,
  *  then for move_space_note + delete_space_note, then for media (add_media /
- *  get_media / list_media and the oms-asset: reference scheme). Kept stable
+ *  get_media / list_media and the oms-asset: reference scheme), then for
+ *  edit_space_note (exact-text edits without resending the page). Kept stable
  *  even as the embedding model / reranker / planner change underneath. */
-const CONTRACT_VERSION = "2.18";
+const CONTRACT_VERSION = "2.19";
 
 /** Tools marked deprecated by contract v2. Empty until telemetry confirms an
  *  active tool has a stable replacement and no live callers — then it moves
@@ -185,7 +187,7 @@ export async function buildMcpServer(auth: AuthContext): Promise<McpServer> {
         "",
         "FRIENDS: brains shared with you (list_friends) mirror the same read routing via *_friend variants: recall_friend / search_friend_brain (fast), research_friend (deep), get_friend_neighbors / get_friend_backlinks / search_friend_by_entity / friend_timeline (navigate). Always read-only; capped at the visibility they granted. Never answer about a friend from your own brain.",
         "",
-        "WRITING: prefer the specific tools (remember, add_person, upsert_project, add_to_project, set_goal, log_journal, update_identity) when you know the destination. Use write_brain to auto-route + dedupe when you don't. For a company wiki use the *_space write tools (create_space_note / update_space_note / append_space_note, or write_space to auto-route). Never invent facts; capture durable info in the moment.",
+        "WRITING: prefer the specific tools (remember, add_person, upsert_project, add_to_project, set_goal, log_journal, update_identity) when you know the destination. Use write_brain to auto-route + dedupe when you don't. For a company wiki use the *_space write tools (create_space_note / update_space_note / edit_space_note / append_space_note, or write_space to auto-route). Never invent facts; capture durable info in the moment.",
         "",
         "MEDIA: notes can embed images, video and interactive HTML. In a body they appear as a `:::image` / `:::video` block whose `src` is `oms-asset:<id>`, or an `:::embed` block whose `url` is either an external link or an `oms-asset:<id>` HTML asset — references, not URLs; you cannot read the content from the markdown. To SEE an image, call get_media with that reference; it comes back as visual content you can reason about. Do that whenever the answer depends on what the image shows. To store one (a screenshot, a diagram, a photo — or a self-contained interactive HTML prototype built for the person), call add_media with base64 `data` or a `source_url`, plus `note_path` to embed it. list_media shows what exists. Never invent an oms-asset id.",
         "",
@@ -195,7 +197,7 @@ export async function buildMcpServer(auth: AuthContext): Promise<McpServer> {
         "",
         "AFTER WRITING: every write returns a `url` deep link to the note. Always surface that link to the owner so they can open what you just saved.",
         "",
-        "REVISION MERGE: read_note / read_space_note return `revision`. Pass it as `base_revision` on update_* / append_* so concurrent edits don't clobber each other. On conflict the tool returns `conflict: true`, `current_revision`, and the latest `markdown` — merge your intended changes into that body, then retry with `base_revision` set to `current_revision`.",
+        "REVISION MERGE: read_note / read_space_note return `revision`. Pass it as `base_revision` on update_* / edit_* / append_* so concurrent edits don't clobber each other. On conflict the tool returns `conflict: true`, `current_revision`, and the latest `markdown` — merge your intended changes into that body, then retry with `base_revision` set to `current_revision`.",
       ].join("\n"),
     },
   );
@@ -557,7 +559,7 @@ export async function buildMcpServer(auth: AuthContext): Promise<McpServer> {
           comments:
             "list_comments / add_comment / resolve_comment (and list_space_comments / add_space_comment / resolve_space_comment for company wikis) — talk to the person on a note without editing it. `quote` anchors a comment to an exact span, which shows as a highlight in the app; list_comments with no path returns every open thread, i.e. what still needs attention. Any space member can comment, including roles that cannot write notes.",
           spaces:
-            "company wikis (list_spaces) mirror the same routing via *_space variants: recall_space / search_space (fast), research_space (deep), get_space_neighbors / get_space_backlinks / search_space_by_entity / space_timeline (navigate), create_space_note / update_space_note / append_space_note / write_space (write, owner/admin)",
+            "company wikis (list_spaces) mirror the same routing via *_space variants: recall_space / search_space (fast), research_space (deep), get_space_neighbors / get_space_backlinks / search_space_by_entity / space_timeline (navigate), create_space_note / update_space_note / edit_space_note / append_space_note / write_space (write, owner/admin)",
           friends:
             "shared brains (list_friends) mirror the same read routing via *_friend variants: recall_friend / search_friend_brain (fast), research_friend (deep), get_friend_neighbors / get_friend_backlinks / search_friend_by_entity / friend_timeline (navigate) — always read-only, capped at granted visibility",
           media:
@@ -1166,7 +1168,7 @@ export async function buildMcpServer(auth: AuthContext): Promise<McpServer> {
     {
       title: "Update a company wiki note",
       description:
-        "Update a note's body and/or frontmatter inside a company wiki. Requires owner/admin role and a writable connection. Pass `base_revision` from read_space_note; on conflict returns latest `markdown` to merge before retry. Rewriting a spec, PRD or plan that is not approved yet is gated: the first call returns a draft preview to show the owner, and only a second call carrying the returned `confirm_token` actually writes. An approved spec updates directly.",
+        "Update a note's body and/or frontmatter inside a company wiki. `body` replaces the whole page: to change a line or tick a checkbox, use edit_space_note instead. Requires owner/admin role and a writable connection. Pass `base_revision` from read_space_note; on conflict returns latest `markdown` to merge before retry. Rewriting a spec, PRD or plan that is not approved yet is gated: the first call returns a draft preview to show the owner, and only a second call carrying the returned `confirm_token` actually writes. An approved spec updates directly.",
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         space: z.string().describe("space slug from list_spaces"),
@@ -1252,6 +1254,78 @@ export async function buildMcpServer(auth: AuthContext): Promise<McpServer> {
           base_revision,
         );
         return text(withUrl({ space: s.slug, appended: note.path, revision: note.revision }, s.id));
+      } catch (err) {
+        const conflict = revisionConflictText(err);
+        if (conflict) return conflict;
+        throw err;
+      }
+    },
+  );
+
+  server.registerTool(
+    "edit_space_note",
+    {
+      title: "Edit part of a company wiki note",
+      description:
+        "Change part of a note's body inside a company wiki by exact-text replacement, without resending the whole page — use it to tick a checkbox, fix a line or rewrite one bullet. The server reads the live note, applies `edits` in order (each against the body as the edits before it left it) and writes one new revision. Each `old_text` must occur exactly once in the body at that point: include enough surrounding text to make it unique. If any edit doesn't match exactly once, nothing is written. Edits apply to the body only, not the frontmatter (use update_space_note for title/tags/visibility). Requires owner/admin role and a writable connection. Pass `base_revision` from read_space_note; on conflict returns latest `markdown` and `current_revision` to retry against. Editing a spec, PRD or plan that is not approved yet is gated like update_space_note: the first call returns a draft preview, and only a second call carrying the returned `confirm_token` writes. An approved spec edits directly.",
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      inputSchema: {
+        space: z.string().describe("space slug from list_spaces"),
+        path: z.string(),
+        edits: z
+          .array(
+            z.object({
+              old_text: z.string().min(1).describe("exact text to replace; must occur exactly once"),
+              new_text: z.string().describe("replacement; empty deletes old_text"),
+            }),
+          )
+          .min(1)
+          .max(MAX_TEXT_EDITS)
+          .describe("replacements, applied in order"),
+        base_revision: z
+          .string()
+          .optional()
+          .describe("revision from read_space_note; on conflict returns latest markdown to retry against"),
+        confirm_token: confirmTokenSchema,
+      },
+    },
+    async ({ space, path, edits, base_revision, confirm_token }) => {
+      const s = findSpace(await companySpaces(), space);
+      requireCompanyWrite(s);
+      try {
+        // The gate needs the page as it would be written; editNote applies the
+        // same edits again under the note's lock, against whatever is live then.
+        const current = await brain.readNote(s.id, path, s.allowed);
+        await brain.checkRevision(s.id, path, s.allowed, base_revision);
+        const pending = await gateWorkDoc({
+          spaceId: s.id,
+          space: s.slug,
+          path,
+          body: applyTextEdits(current.body, edits),
+          scope: s.allowed,
+          confirmToken: confirm_token,
+        });
+        if (pending) return text(pending);
+        const note = await brain.editNote(
+          s.id,
+          path,
+          edits,
+          s.allowed,
+          await mcpAttr(`edit ${path}`),
+          base_revision,
+        );
+        return text(
+          withUrl(
+            {
+              space: s.slug,
+              edited: note.path,
+              edits: edits.length,
+              revision: note.revision,
+              ...(note.unchanged ? { unchanged: true } : {}),
+            },
+            s.id,
+          ),
+        );
       } catch (err) {
         const conflict = revisionConflictText(err);
         if (conflict) return conflict;
@@ -1433,7 +1507,7 @@ export async function buildMcpServer(auth: AuthContext): Promise<McpServer> {
     {
       title: "Save to a company wiki (auto-routed)",
       description:
-        "Capture durable info into a company wiki without deciding WHERE it goes — same as write_brain, but scoped to that space. The router classifies it, dedupes against existing notes, and writes it to the right place. Returns the resolved `path`, `category`, `operation`, and `related` (possible duplicates). Prefer the specific space tools (create_space_note / update_space_note / append_space_note) when you know the destination. Requires owner/admin role and a writable connection. Pass `apply=false` to preview the routing without writing. Never writes to the personal brain.",
+        "Capture durable info into a company wiki without deciding WHERE it goes — same as write_brain, but scoped to that space. The router classifies it, dedupes against existing notes, and writes it to the right place. Returns the resolved `path`, `category`, `operation`, and `related` (possible duplicates). Prefer the specific space tools (create_space_note / update_space_note / edit_space_note / append_space_note) when you know the destination. Requires owner/admin role and a writable connection. Pass `apply=false` to preview the routing without writing. Never writes to the personal brain.",
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       inputSchema: {
         space: z.string().describe("space slug from list_spaces"),

@@ -11,6 +11,7 @@ import { embedQuery, embedTexts, embeddingsEnabled } from "./embeddings.js";
 import { emitBrainEvent } from "./events.js";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "./errors.js";
 import { excerptOf, parseNote, serializeNote, todayISO } from "./frontmatter.js";
+import { applyTextEdits, type TextEdit } from "./note-edits.js";
 import { passageBudget, passageOf } from "./passages.js";
 import { stripRedundantTitleH1 } from "./titleBody.js";
 import type { BrainIndex } from "./indexer/types.js";
@@ -219,6 +220,12 @@ export class Brain {
   async getRevision(userId: string, path: string, allowed: Visibility[]): Promise<string | null> {
     await this.readNote(userId, path, allowed);
     return this.versions.latestRevision(userId, path, allowed);
+  }
+
+  /** Throws ConflictError (with the latest markdown) when `baseRevision` is
+   *  stale. Advisory outside a write: the write re-checks under the lock. */
+  async checkRevision(userId: string, path: string, allowed: Visibility[], baseRevision?: string): Promise<void> {
+    await this.assertRevision(userId, path, allowed, baseRevision);
   }
 
   private async assertRevision(
@@ -541,6 +548,35 @@ export class Brain {
     return withNoteLock(noteLockKey(userId, path), async () => {
       const current = await this.readNote(userId, path, allowed);
       const body = `${current.body.replace(/\s+$/, "")}\n\n${text.trim()}\n`;
+      return this.updateNoteLocked(userId, path, { body, base_revision: baseRevision }, allowed, attr);
+    });
+  }
+
+  /**
+   * Replace pieces of a note's body in place (`edits` in order, each `old_text`
+   * exactly once) without the caller resending the whole page. Read, check and
+   * write happen under the note's lock and go through the same write as
+   * updateNote (revision CAS, versions, collab push). A stale `baseRevision`
+   * conflicts before any edit is tried; an edit that doesn't match writes
+   * nothing. Edits that leave the body as it was write nothing either and
+   * return the current revision with `unchanged: true`.
+   */
+  async editNote(
+    userId: string,
+    path: string,
+    edits: readonly TextEdit[],
+    allowed: Visibility[],
+    attr?: WriteAttribution,
+    baseRevision?: string,
+  ): Promise<Note & { unchanged?: boolean }> {
+    return withNoteLock(noteLockKey(userId, path), async () => {
+      const current = await this.readNote(userId, path, allowed);
+      await this.assertRevision(userId, path, allowed, baseRevision);
+      const body = applyTextEdits(current.body, edits);
+      if (body === current.body) {
+        const revision = await this.versions.latestRevision(userId, path, allowed);
+        return { ...current, revision: revision ?? undefined, unchanged: true };
+      }
       return this.updateNoteLocked(userId, path, { body, base_revision: baseRevision }, allowed, attr);
     });
   }
